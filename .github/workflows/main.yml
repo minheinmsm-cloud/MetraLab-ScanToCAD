@@ -1,0 +1,60 @@
+name: Build Windows EXE
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Check required files are in the repo root
+        shell: bash
+        run: |
+          for f in scantopdf.py tracer.py viewport.py ai_lines.py ai_runner.py builtin_ai.py download_models.py helpbot.py livechat.py requirements.txt; do
+            test -f "$f" || { echo "::error::Missing $f in the repo root - commit it and push again"; exit 1; }
+          done
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt pyinstaller
+
+      - name: Download built-in AI model (checksum-verified)
+        run: python download_models.py
+
+      - name: Build EXE
+        run: >
+          pyinstaller --onefile --windowed --name ScanToPDF
+          --hidden-import win32com.client
+          --hidden-import win32timezone
+          --collect-all ezdxf
+          --collect-all pymupdf
+          --collect-all rapidocr_onnxruntime
+          --collect-all onnxruntime
+          --add-data "ai_runner.py;."
+          --add-data "models;models"
+          scantopdf.py
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ScanToPDF-windows
+          path: dist/ScanToPDF.exe
+
+      - name: Attach to GitHub Release (tags only)
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: dist/ScanToPDF.exe
