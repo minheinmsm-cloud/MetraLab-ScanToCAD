@@ -1,5 +1,11 @@
 # AI line engines – setup
 
+## Built-in engine (nothing to install)
+**M-LSD tiny (built-in)** runs inside the app with ONNX Runtime. The GitHub workflow downloads the model
+(`download_models.py`, checksum-verified, Apache-2.0) and packs it into `ScanToPDF.exe`, so just pick it in
+**Line engine** and click **Trace lines**. Running from source? Run `python download_models.py` once.
+The engines below are optional extras for comparing other models.
+
 ScanToPDF runs each engine in **your own Python environment** by calling `ai_runner.py`
 (so PyTorch / TFLite are never bundled into the .exe). In the app: pick the engine in
 **Line engine**, open **AI settings…**, fill in the paths, then click **Trace lines**.

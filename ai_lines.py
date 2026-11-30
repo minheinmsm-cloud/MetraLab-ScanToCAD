@@ -13,7 +13,8 @@ import time
 import tracer
 
 CLASSIC = "Classic (built-in)"
-ENGINES = [CLASSIC, "DeepLSD", "M-LSD", "HAWP", "Custom command (LETR…)"]
+BUILTIN = "M-LSD tiny (built-in)"
+ENGINES = [CLASSIC, BUILTIN, "DeepLSD", "M-LSD", "HAWP", "Custom command (LETR…)"]
 
 # (config key, label, kind) - used by the settings dialog
 FIELDS = {
@@ -27,7 +28,7 @@ FIELDS = {
              ("hawp_ckpt", "Checkpoint (.pth)", "file")],
     "Custom command (LETR…)": [("custom_cmd", "Command, use {image} {out} {python}", "text")],
 }
-DEFAULT_THRESHOLD = {"DeepLSD": 3.0, "M-LSD": 0.1, "HAWP": 0.05}
+DEFAULT_THRESHOLD = {"DeepLSD": 3.0, "M-LSD": 0.1, "HAWP": 0.05, BUILTIN: 0.1}
 CONFIG_PATH = os.path.join(os.path.expanduser("~"), ".scantopdf.json")
 
 
@@ -116,6 +117,11 @@ def read_segments(path):
 
 def detect(engine, pil_img, cfg, dpi=200, min_len_mm=5.0, gap_mm=1.5, poll=None):
     """Run an AI engine on pil_img and return cleaned segments in image pixel coordinates."""
+    if engine == BUILTIN:  # runs in-process with onnxruntime, nothing to install
+        import builtin_ai
+        return builtin_ai.detect(pil_img, cfg, dpi=dpi, min_len_mm=min_len_mm, gap_mm=gap_mm,
+                                 threshold=float(cfg.get(f"thr_{BUILTIN}", DEFAULT_THRESHOLD[BUILTIN])),
+                                 poll=poll)
     with tempfile.TemporaryDirectory(prefix="stp_") as tmp:
         img_path, out_path = os.path.join(tmp, "page.png"), os.path.join(tmp, "lines.json")
         pil_img.convert("RGB").save(img_path)
