@@ -103,7 +103,7 @@ def make_input(sess, rgb_tile):
 
 # ---------------------------------------------------------------- main entry
 def detect(pil_img, cfg=None, dpi=200, min_len_mm=5.0, gap_mm=1.5, threshold=0.1,
-           poll=None, session=None):
+           poll=None, session=None, verify=True, mode="Clean / digital plot", declutter=True):
     cfg = cfg or {}
     sess = session or get_session(cfg)
     size = int((sess.get_inputs()[0].shape[1] if sess.get_inputs()[0].shape[-1] in (3, 4)
@@ -128,4 +128,5 @@ def detect(pil_img, cfg=None, dpi=200, min_len_mm=5.0, gap_mm=1.5, threshold=0.1
                 segs.append([a + x0, b + y0, c + x0, d + y0])
             if poll:
                 poll()
-    return tracer.postprocess_segments(segs, dpi=dpi, min_len_mm=min_len_mm, gap_mm=gap_mm)
+    return tracer.postprocess_segments(segs, dpi=dpi, min_len_mm=min_len_mm, gap_mm=gap_mm,
+                                       image=pil_img if verify else None, mode=mode, declutter=declutter)

@@ -105,12 +105,61 @@ def _ortho_snap(segs, tol_deg):
     return res
 
 
-def postprocess_segments(segs, dpi=200, min_len_mm=5.0, gap_mm=1.5, ortho_snap=True):
-    """Clean up raw segments from any detector: snap, merge collinear pieces, drop short ones."""
+def verify_segments(segs, pil_img, dpi=200, mode="Clean / digital plot", tol_mm=0.4,
+                    gap_mm=1.5, min_len_mm=5.0, declutter=True):
+    """Keep only the parts of proposed segments that really lie on ink, and centre them on it.
+
+    AI detectors hallucinate lines in white space and extend real ones past their ends; this
+    trims every proposal to the drawn pixels (gaps up to gap_mm are bridged, e.g. dashes)."""
+    gray = np.array(pil_img.convert("L"))
+    H, W = gray.shape
+    px_mm = dpi / 25.4
+    ink = _binarize(gray, mode, px_mm, declutter=declutter) > 0
+    tol = max(1, int(round(tol_mm * px_mm)))
+    near = cv2.dilate(ink.astype(np.uint8), np.ones((2 * tol + 1, 2 * tol + 1), np.uint8)) > 0
+    gap_px = max(2, int(gap_mm * px_mm))
+    min_len = max(8, int(min_len_mm * px_mm))
+    offs = np.arange(-tol, tol + 1)
+    out = []
+    for x1, y1, x2, y2 in segs:
+        L = math.hypot(x2 - x1, y2 - y1)
+        if L < min_len:
+            continue
+        n = int(L) + 1
+        t = np.linspace(0.0, 1.0, n)
+        xs, ys = x1 + (x2 - x1) * t, y1 + (y2 - y1) * t
+        ix, iy = np.clip(np.rint(xs).astype(int), 0, W - 1), np.clip(np.rint(ys).astype(int), 0, H - 1)
+        hit = np.flatnonzero(near[iy, ix])
+        if hit.size == 0:
+            continue
+        cuts = np.flatnonzero(np.diff(hit) > gap_px + 1)
+        starts = np.r_[hit[0], hit[cuts + 1]]
+        ends = np.r_[hit[cuts], hit[-1]]
+        ux, uy = (x2 - x1) / L, (y2 - y1) / L
+        for a, b in zip(starts, ends):
+            if b - a < min_len:
+                continue
+            # centre the run on the ink: mean perpendicular offset of ink pixels inside the band
+            m = np.arange(a, b + 1, 2)
+            px, py = xs[m], ys[m]
+            sx = np.clip(np.rint(px[None, :] - uy * offs[:, None]).astype(int), 0, W - 1)
+            sy = np.clip(np.rint(py[None, :] + ux * offs[:, None]).astype(int), 0, H - 1)
+            counts = ink[sy, sx].sum(axis=1).astype(float)
+            shift = float((counts * offs).sum() / counts.sum()) if counts.sum() > 0 else 0.0
+            out.append((xs[a] - uy * shift, ys[a] + ux * shift, xs[b] - uy * shift, ys[b] + ux * shift))
+    return out
+
+
+def postprocess_segments(segs, dpi=200, min_len_mm=5.0, gap_mm=1.5, ortho_snap=True,
+                         image=None, mode="Clean / digital plot", declutter=True):
+    """Clean up raw segments from any detector. If `image` is given, first trim them to real ink."""
     px_mm = dpi / 25.4
     min_len = max(8, int(min_len_mm * px_mm))
     gap_px = max(2.0, gap_mm * px_mm)
     segs = [tuple(map(float, s)) for s in segs]
+    if image is not None:
+        segs = verify_segments(segs, image, dpi, mode, gap_mm=gap_mm, min_len_mm=min_len_mm,
+                               declutter=declutter)
     if ortho_snap:
         segs = _ortho_snap(segs, 1.5)
     segs = _merge(segs, ang_tol=1.0, dist_tol=max(2.0, 0.6 * px_mm), gap=gap_px)

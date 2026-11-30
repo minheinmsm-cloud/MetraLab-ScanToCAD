@@ -123,6 +123,8 @@ class App(tk.Tk):
         ttk.Checkbutton(row2, text="Ignore text in lines", variable=self.declutter).pack(side="left", padx=(8, 0))
         self.use_ocr = tk.BooleanVar(value=True)
         ttk.Checkbutton(row2, text="AI text in DXF", variable=self.use_ocr).pack(side="left", padx=(8, 0))
+        self.verify = tk.BooleanVar(value=True)
+        ttk.Checkbutton(row2, text="Verify AI lines on ink", variable=self.verify).pack(side="left", padx=(8, 0))
         self.show_trace = tk.BooleanVar(value=True)
         ttk.Checkbutton(row2, text="Show overlay", variable=self.show_trace,
                         command=self._draw_trace).pack(side="left", padx=(8, 0))
@@ -363,7 +365,9 @@ class App(tk.Tk):
                 self.status.config(text=f"Running {engine}… (large pages can take a minute)")
                 lines = ai_lines.detect(
                     engine, page["img"], ai_lines.load_config(), dpi=int(self.dpi.get()),
-                    min_len_mm=float(self.min_len.get()), poll=self.update)
+                    min_len_mm=float(self.min_len.get()), poll=self.update,
+                    verify=self.verify.get(), mode=self.trace_mode.get(),
+                    declutter=self.declutter.get())
         except Exception as e:
             messagebox.showerror("Trace failed", str(e))
             return False

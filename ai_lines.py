@@ -115,13 +115,14 @@ def read_segments(path):
     return segs
 
 
-def detect(engine, pil_img, cfg, dpi=200, min_len_mm=5.0, gap_mm=1.5, poll=None):
+def detect(engine, pil_img, cfg, dpi=200, min_len_mm=5.0, gap_mm=1.5, poll=None,
+           verify=True, mode="Clean / digital plot", declutter=True):
     """Run an AI engine on pil_img and return cleaned segments in image pixel coordinates."""
     if engine == BUILTIN:  # runs in-process with onnxruntime, nothing to install
         import builtin_ai
         return builtin_ai.detect(pil_img, cfg, dpi=dpi, min_len_mm=min_len_mm, gap_mm=gap_mm,
                                  threshold=float(cfg.get(f"thr_{BUILTIN}", DEFAULT_THRESHOLD[BUILTIN])),
-                                 poll=poll)
+                                 poll=poll, verify=verify, mode=mode, declutter=declutter)
     with tempfile.TemporaryDirectory(prefix="stp_") as tmp:
         img_path, out_path = os.path.join(tmp, "page.png"), os.path.join(tmp, "lines.json")
         pil_img.convert("RGB").save(img_path)
@@ -139,4 +140,5 @@ def detect(engine, pil_img, cfg, dpi=200, min_len_mm=5.0, gap_mm=1.5, poll=None)
         if not os.path.exists(out_path):
             raise RuntimeError(f"{engine} finished but wrote no result file.")
         raw = read_segments(out_path)
-    return tracer.postprocess_segments(raw, dpi=dpi, min_len_mm=min_len_mm, gap_mm=gap_mm)
+    return tracer.postprocess_segments(raw, dpi=dpi, min_len_mm=min_len_mm, gap_mm=gap_mm,
+                                       image=pil_img if verify else None, mode=mode, declutter=declutter)
