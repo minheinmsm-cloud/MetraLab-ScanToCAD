@@ -1,7 +1,11 @@
 """ScanToPDF - scan documents (WIA scanners) or import images, then save as one PDF."""
 import os
+import queue
 import tempfile
+import threading
 import time
+import urllib.parse
+import webbrowser
 import uuid
 import tkinter as tk
 from tkinter import ttk, filedialog, messagebox, simpledialog
@@ -9,11 +13,16 @@ from tkinter import ttk, filedialog, messagebox, simpledialog
 from PIL import Image, ImageTk
 
 import ai_lines
+import helpbot
 import tracer
 import viewport
 
 WIA_PNG = "{B96B3CAF-0728-11D3-9D7B-0000F81EF32E}"
 BLUE, GREEN = "#1fa0d8", "#3cb878"
+# Where 'Send feedback' goes. Set once as the developer: an email address or a GitHub
+# "new issue" link, e.g. "https://github.com/<you>/MetraLab-ScanToCAD/issues/new".
+# Users can override it in the chat's settings (gear button).
+FEEDBACK_TARGET = ""
 
 
 def scan_one():
@@ -54,6 +63,8 @@ class App(tk.Tk):
         self._preview_ref = None
         self.zoom, self.pan, self._drag = 1.0, [0.0, 0.0], None
         self._last_idx = None
+        self.chat_visible, self._chat_greeted, self._chat_busy = False, False, False
+        self._chat_hist, self._chat_q = [], queue.Queue()
         self._view_src = self._view_mode = self._view_img = None
         self._img_box, self._disp_scale = (0, 0, 1, 1), 1.0
 
@@ -62,6 +73,7 @@ class App(tk.Tk):
         self._build_tracebar()
         self._build_body()
         self._build_footer()
+        self._build_chat()
 
         self.bind("<Delete>", lambda e: self.delete_page())
         self.bind("<Control-s>", lambda e: self.save_pdf())
@@ -104,6 +116,7 @@ class App(tk.Tk):
         ttk.Combobox(row1, textvariable=self.engine, state="readonly", width=22,
                      values=ai_lines.ENGINES).pack(side="left")
         ttk.Button(row1, text="AI settings…", command=self.ai_settings).pack(side="left", padx=4)
+        ttk.Button(row1, text="Chat / Feedback", command=self.toggle_chat).pack(side="left", padx=4)
 
         row2 = ttk.Frame(self, padding=(6, 0, 6, 4))
         row2.pack(fill="x")
@@ -130,7 +143,7 @@ class App(tk.Tk):
                         command=self._draw_trace).pack(side="left", padx=(8, 0))
 
     def _build_body(self):
-        body = ttk.PanedWindow(self, orient="horizontal")
+        body = self.body = ttk.PanedWindow(self, orient="horizontal")
         body.pack(fill="both", expand=True, padx=6, pady=4)
 
         left = ttk.Frame(body)
@@ -439,6 +452,173 @@ class App(tk.Tk):
 
         bar = ttk.Frame(body)
         bar.pack(fill="x", pady=8)
+        ttk.Button(bar, text="Save", command=ok).pack(side="right")
+        ttk.Button(bar, text="Cancel", command=win.destroy).pack(side="right", padx=6)
+
+    # ---------- chat / feedback ----------
+    def _build_chat(self):
+        f = self.chat_frame = ttk.Frame(self.body, padding=6)
+        head = ttk.Frame(f)
+        head.pack(fill="x")
+        ttk.Label(head, text="Chat / Feedback", font=("Segoe UI", 11, "bold")).pack(side="left")
+        ttk.Button(head, text="⚙", width=3, command=self.chat_settings).pack(side="right")
+        ttk.Button(head, text="Send feedback", command=self.chat_feedback).pack(side="right", padx=4)
+        self.chat_mode = ttk.Label(f, foreground="#6b7280", wraplength=300, justify="left")
+        self.chat_mode.pack(fill="x", pady=(2, 4))
+        box = ttk.Frame(f)
+        box.pack(fill="both", expand=True)
+        self.chat_text = tk.Text(box, width=38, wrap="word", state="disabled", relief="flat",
+                                 bg="#ffffff", font=("Segoe UI", 10), padx=8, pady=6)
+        sb = ttk.Scrollbar(box, command=self.chat_text.yview)
+        self.chat_text.config(yscrollcommand=sb.set)
+        self.chat_text.pack(side="left", fill="both", expand=True)
+        sb.pack(side="right", fill="y")
+        self.chat_text.tag_config("user_h", foreground=BLUE, font=("Segoe UI", 9, "bold"))
+        self.chat_text.tag_config("bot_h", foreground=GREEN, font=("Segoe UI", 9, "bold"))
+        self.chat_text.tag_config("sys", foreground="#6b7280", font=("Segoe UI", 9, "italic"))
+        self.chat_status = ttk.Label(f, text="", foreground="#6b7280")
+        self.chat_status.pack(fill="x")
+        row = ttk.Frame(f)
+        row.pack(fill="x", pady=(4, 0))
+        self.chat_entry = ttk.Entry(row)
+        self.chat_entry.pack(side="left", fill="x", expand=True)
+        self.chat_entry.bind("<Return>", lambda e: self.chat_send())
+        ttk.Button(row, text="Send", command=self.chat_send).pack(side="left", padx=(4, 0))
+
+    def _chat_refresh_mode(self):
+        if ai_lines.load_config().get("anthropic_key", "").strip():
+            self.chat_mode.config(text="AI mode: your questions are sent to Claude (needs internet). "
+                                       "Messages are also saved on this PC.")
+        else:
+            self.chat_mode.config(text="Offline help: answers common questions without internet. Add an "
+                                       "API key in ⚙ to ask Claude. Messages are saved on this PC.")
+
+    def toggle_chat(self):
+        if self.chat_visible:
+            self.body.forget(self.chat_frame)
+        else:
+            self.body.add(self.chat_frame, weight=2)
+            self._chat_refresh_mode()
+            if not self._chat_greeted:
+                self._chat_greeted = True
+                self.chat_say("bot", "Hi! Ask me anything about ScanToPDF - scanning, PDFs, line tracing, "
+                                     "text reading or DXF export. Your questions appear here. Unanswered ones "
+                                     "are flagged so they can be improved.")
+            self.chat_entry.focus_set()
+        self.chat_visible = not self.chat_visible
+
+    def chat_say(self, role, text):
+        t = self.chat_text
+        t.config(state="normal")
+        name = {"user": "You", "bot": "Help"}.get(role)
+        if name:
+            t.insert("end", name + "\n", (role + "_h",))
+        t.insert("end", text + "\n\n", (role,) if role == "sys" else ())
+        t.config(state="disabled")
+        t.see("end")
+
+    def chat_send(self):
+        q = self.chat_entry.get().strip()
+        if not q or self._chat_busy:
+            return
+        self.chat_entry.delete(0, "end")
+        self.chat_say("user", q)
+        cfg = ai_lines.load_config()
+        key = cfg.get("anthropic_key", "").strip()
+        if not key:
+            self._chat_offline(q)
+            return
+        self._chat_busy = True
+        self.chat_status.config(text="Thinking…")
+        helpbot.log("user", q)
+        self._chat_hist.append({"role": "user", "content": q})
+        ctx = (f"engine={self.engine.get()}, pages={len(self.pages)}, DPI={self.dpi.get()}, "
+               f"scale=1:{self.dxf_scale.get()}")
+        hist, model = list(self._chat_hist), cfg.get("claude_model") or helpbot.DEFAULT_MODEL
+
+        def work():
+            try:
+                self._chat_q.put(("ok", q, helpbot.ask_claude(hist, key, model, ctx)))
+            except Exception as e:  # network, key, quota ...
+                self._chat_q.put(("err", q, str(e)))
+
+        threading.Thread(target=work, daemon=True).start()
+        self.after(150, self._chat_poll)
+
+    def _chat_offline(self, q, note=None):
+        """Answer from the built-in FAQ. `note` is set when this is a fallback after a Claude error."""
+        ans, found = helpbot.answer(q)
+        if note:
+            self.chat_say("sys", note)
+        else:
+            helpbot.log("user", q, found)       # (the Claude path already logged the question)
+        helpbot.log("bot", ans, found)
+        self.chat_say("bot", ans)
+
+    def _chat_poll(self):
+        try:
+            kind, q, text = self._chat_q.get_nowait()
+        except queue.Empty:
+            self.after(150, self._chat_poll)
+            return
+        self._chat_busy = False
+        self.chat_status.config(text="")
+        if kind == "ok":
+            self._chat_hist.append({"role": "assistant", "content": text})
+            helpbot.log("bot", text)
+            self.chat_say("bot", text)
+        else:
+            self._chat_hist.pop()  # drop the question that got no answer
+            self._chat_offline(q, note=f"Claude is unavailable ({text}). Using offline help instead.")
+
+    def chat_feedback(self):
+        target = (ai_lines.load_config().get("feedback_url") or FEEDBACK_TARGET).strip()
+        if not target:
+            messagebox.showinfo("ScanToPDF", "No feedback address is set yet. Click the ⚙ button and enter "
+                                "an email address or a GitHub issues link.\n\nYour chat is saved at:\n"
+                                + helpbot.LOG_PATH)
+            return
+        body = helpbot.transcript() or "(no messages yet)"
+        if target.lower().startswith("http"):
+            url = target + ("&" if "?" in target else "?") + urllib.parse.urlencode(
+                {"title": "ScanToPDF feedback", "body": body[-3000:]})
+        else:
+            url = "mailto:" + target + "?" + urllib.parse.urlencode(
+                {"subject": "ScanToPDF feedback", "body": body[-1500:]}, quote_via=urllib.parse.quote)
+        webbrowser.open(url)
+        self.chat_say("sys", "Opened your browser / mail app with this chat. Press send there to submit it.")
+
+    def chat_settings(self):
+        cfg = ai_lines.load_config()
+        win = tk.Toplevel(self)
+        win.title("Chat settings")
+        win.transient(self)
+        win.geometry("560x250")
+        body = ttk.Frame(win, padding=10)
+        body.pack(fill="both", expand=True)
+        vars_ = {}
+        for key, label, secret in (
+                ("anthropic_key", "Claude API key (optional)", True),
+                ("claude_model", f"Claude model (blank = {helpbot.DEFAULT_MODEL})", False),
+                ("feedback_url", "Feedback email or GitHub issues link", False)):
+            ttk.Label(body, text=label).pack(anchor="w", pady=(6, 0))
+            v = tk.StringVar(value=cfg.get(key) or (FEEDBACK_TARGET if key == "feedback_url" else ""))
+            vars_[key] = v
+            ttk.Entry(body, textvariable=v, show="*" if secret else "").pack(fill="x")
+        ttk.Label(body, foreground="#6b7280", wraplength=520, justify="left", text=(
+            "With a key, questions are sent to Anthropic's API and billed to your account. The key is "
+            "saved in plain text in .scantopdf.json on this PC - never put a key into a shared build.")
+                  ).pack(anchor="w", pady=8)
+
+        def ok():
+            for k, v in vars_.items():
+                cfg[k] = v.get().strip()
+            ai_lines.save_config(cfg)
+            self._chat_refresh_mode()
+            win.destroy()
+
+        bar = ttk.Frame(body)
+        bar.pack(fill="x")
         ttk.Button(bar, text="Save", command=ok).pack(side="right")
         ttk.Button(bar, text="Cancel", command=win.destroy).pack(side="right", padx=6)
 
