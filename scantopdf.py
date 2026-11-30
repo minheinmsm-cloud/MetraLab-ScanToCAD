@@ -14,6 +14,7 @@ from PIL import Image, ImageTk
 
 import ai_lines
 import helpbot
+import livechat
 import tracer
 import viewport
 
@@ -116,7 +117,8 @@ class App(tk.Tk):
         ttk.Combobox(row1, textvariable=self.engine, state="readonly", width=22,
                      values=ai_lines.ENGINES).pack(side="left")
         ttk.Button(row1, text="AI settings…", command=self.ai_settings).pack(side="left", padx=4)
-        ttk.Button(row1, text="Chat / Feedback", command=self.toggle_chat).pack(side="left", padx=4)
+        self.chat_btn = ttk.Button(row1, text="Chat / Feedback", command=self.toggle_chat)
+        self.chat_btn.pack(side="left", padx=4)
 
         row2 = ttk.Frame(self, padding=(6, 0, 6, 4))
         row2.pack(fill="x")
@@ -463,9 +465,14 @@ class App(tk.Tk):
         ttk.Label(head, text="Chat / Feedback", font=("Segoe UI", 11, "bold")).pack(side="left")
         ttk.Button(head, text="⚙", width=3, command=self.chat_settings).pack(side="right")
         ttk.Button(head, text="Send feedback", command=self.chat_feedback).pack(side="right", padx=4)
-        self.chat_mode = ttk.Label(f, foreground="#6b7280", wraplength=300, justify="left")
+        nb = ttk.Notebook(f)
+        nb.pack(fill="both", expand=True, pady=(4, 0))
+        h, live_tab = ttk.Frame(nb, padding=4), ttk.Frame(nb, padding=4)
+        nb.add(h, text="Help")
+        nb.add(live_tab, text="Live chat")
+        self.chat_mode = ttk.Label(h, foreground="#6b7280", wraplength=300, justify="left")
         self.chat_mode.pack(fill="x", pady=(2, 4))
-        box = ttk.Frame(f)
+        box = ttk.Frame(h)
         box.pack(fill="both", expand=True)
         self.chat_text = tk.Text(box, width=38, wrap="word", state="disabled", relief="flat",
                                  bg="#ffffff", font=("Segoe UI", 10), padx=8, pady=6)
@@ -476,14 +483,15 @@ class App(tk.Tk):
         self.chat_text.tag_config("user_h", foreground=BLUE, font=("Segoe UI", 9, "bold"))
         self.chat_text.tag_config("bot_h", foreground=GREEN, font=("Segoe UI", 9, "bold"))
         self.chat_text.tag_config("sys", foreground="#6b7280", font=("Segoe UI", 9, "italic"))
-        self.chat_status = ttk.Label(f, text="", foreground="#6b7280")
+        self.chat_status = ttk.Label(h, text="", foreground="#6b7280")
         self.chat_status.pack(fill="x")
-        row = ttk.Frame(f)
+        row = ttk.Frame(h)
         row.pack(fill="x", pady=(4, 0))
         self.chat_entry = ttk.Entry(row)
         self.chat_entry.pack(side="left", fill="x", expand=True)
         self.chat_entry.bind("<Return>", lambda e: self.chat_send())
         ttk.Button(row, text="Send", command=self.chat_send).pack(side="left", padx=(4, 0))
+        self._build_live(live_tab)
 
     def _chat_refresh_mode(self):
         if ai_lines.load_config().get("anthropic_key", "").strip():
@@ -498,6 +506,7 @@ class App(tk.Tk):
             self.body.forget(self.chat_frame)
         else:
             self.body.add(self.chat_frame, weight=2)
+            self.chat_btn.config(text="Chat / Feedback")
             self._chat_refresh_mode()
             if not self._chat_greeted:
                 self._chat_greeted = True
@@ -593,16 +602,20 @@ class App(tk.Tk):
         win = tk.Toplevel(self)
         win.title("Chat settings")
         win.transient(self)
-        win.geometry("560x250")
+        win.geometry("560x400")
         body = ttk.Frame(win, padding=10)
         body.pack(fill="both", expand=True)
         vars_ = {}
         for key, label, secret in (
                 ("anthropic_key", "Claude API key (optional)", True),
                 ("claude_model", f"Claude model (blank = {helpbot.DEFAULT_MODEL})", False),
-                ("feedback_url", "Feedback email or GitHub issues link", False)):
+                ("feedback_url", "Feedback email or GitHub issues link", False),
+                ("firebase_api_key", "Firebase Web API key (live chat)", False),
+                ("firebase_db_url", "Firebase database URL (live chat)", False)):
             ttk.Label(body, text=label).pack(anchor="w", pady=(6, 0))
-            v = tk.StringVar(value=cfg.get(key) or (FEEDBACK_TARGET if key == "feedback_url" else ""))
+            default = {"feedback_url": FEEDBACK_TARGET, "firebase_api_key": livechat.FIREBASE_API_KEY,
+                       "firebase_db_url": livechat.FIREBASE_DB_URL}.get(key, "")
+            v = tk.StringVar(value=cfg.get(key) or default)
             vars_[key] = v
             ttk.Entry(body, textvariable=v, show="*" if secret else "").pack(fill="x")
         ttk.Label(body, foreground="#6b7280", wraplength=520, justify="left", text=(
@@ -621,6 +634,228 @@ class App(tk.Tk):
         bar.pack(fill="x")
         ttk.Button(bar, text="Save", command=ok).pack(side="right")
         ttk.Button(bar, text="Cancel", command=win.destroy).pack(side="right", padx=6)
+
+    # ---------- live chat (Firebase, login by email) ----------
+    def _build_live(self, parent):
+        self.live = None                      # livechat.Client once logged in
+        self._live_q = queue.Queue()
+        self._live_room, self._live_last, self._live_busy, self._live_tick_on = None, None, False, False
+        self._live_seen = set()
+        cfg = ai_lines.load_config()
+
+        # -- login screen
+        self.live_login = ttk.Frame(parent)
+        ttk.Label(self.live_login, wraplength=300, justify="left", text=(
+            "Log in to chat live with another user by typing their email address. "
+            "New here? Enter an email and password (6+ characters) and click Sign up.")).pack(anchor="w", pady=4)
+        self.live_email = tk.StringVar(value=cfg.get("live_email", ""))
+        self.live_pw = tk.StringVar()
+        ttk.Label(self.live_login, text="Email").pack(anchor="w")
+        ttk.Entry(self.live_login, textvariable=self.live_email).pack(fill="x")
+        ttk.Label(self.live_login, text="Password").pack(anchor="w", pady=(6, 0))
+        pw = ttk.Entry(self.live_login, textvariable=self.live_pw, show="*")
+        pw.pack(fill="x")
+        pw.bind("<Return>", lambda e: self.live_auth("login"))
+        bar = ttk.Frame(self.live_login)
+        bar.pack(fill="x", pady=8)
+        ttk.Button(bar, text="Log in", command=lambda: self.live_auth("login")).pack(side="left")
+        ttk.Button(bar, text="Sign up", command=lambda: self.live_auth("signup")).pack(side="left", padx=4)
+        ttk.Button(bar, text="Forgot password", command=lambda: self.live_auth("reset")).pack(side="left")
+        self.live_msg = ttk.Label(self.live_login, wraplength=300, justify="left", foreground="#b45309")
+        self.live_msg.pack(anchor="w")
+
+        # -- chat screen
+        self.live_main = ttk.Frame(parent)
+        top = ttk.Frame(self.live_main)
+        top.pack(fill="x")
+        self.live_who = ttk.Label(top, foreground="#6b7280")
+        self.live_who.pack(side="left")
+        ttk.Button(top, text="Log out", command=self.live_logout).pack(side="right")
+        peer = ttk.Frame(self.live_main)
+        peer.pack(fill="x", pady=4)
+        ttk.Label(peer, text="Chat with:").pack(side="left")
+        self.live_peer = tk.StringVar(value=cfg.get("live_peer", ""))
+        pe = ttk.Entry(peer, textvariable=self.live_peer)
+        pe.pack(side="left", fill="x", expand=True, padx=4)
+        pe.bind("<Return>", lambda e: self.live_open())
+        ttk.Button(peer, text="Open", command=self.live_open).pack(side="left")
+        box = ttk.Frame(self.live_main)
+        box.pack(fill="both", expand=True)
+        self.live_text = tk.Text(box, width=38, wrap="word", state="disabled", relief="flat",
+                                 bg="#ffffff", font=("Segoe UI", 10), padx=8, pady=6)
+        sb = ttk.Scrollbar(box, command=self.live_text.yview)
+        self.live_text.config(yscrollcommand=sb.set)
+        self.live_text.pack(side="left", fill="both", expand=True)
+        sb.pack(side="right", fill="y")
+        self.live_text.tag_config("me_h", foreground=BLUE, font=("Segoe UI", 9, "bold"))
+        self.live_text.tag_config("other_h", foreground=GREEN, font=("Segoe UI", 9, "bold"))
+        self.live_text.tag_config("sys", foreground="#6b7280", font=("Segoe UI", 9, "italic"))
+        self.live_status = ttk.Label(self.live_main, foreground="#6b7280")
+        self.live_status.pack(fill="x")
+        row = ttk.Frame(self.live_main)
+        row.pack(fill="x", pady=(4, 0))
+        self.live_entry = ttk.Entry(row)
+        self.live_entry.pack(side="left", fill="x", expand=True)
+        self.live_entry.bind("<Return>", lambda e: self.live_send())
+        ttk.Button(row, text="Send", command=self.live_send).pack(side="left", padx=(4, 0))
+
+        self.live_login.pack(fill="both", expand=True)
+        self.after(200, self._live_pump)
+
+    def _live_async(self, fn, done):
+        """Run fn() in a thread (network!) and call done(result, error) back on the Tk thread."""
+        def work():
+            try:
+                self._live_q.put((done, fn(), None))
+            except Exception as e:
+                self._live_q.put((done, None, e))
+        threading.Thread(target=work, daemon=True).start()
+
+    def _live_pump(self):
+        try:
+            while True:
+                done, res, exc = self._live_q.get_nowait()
+                done(res, exc)
+        except queue.Empty:
+            pass
+        self.after(200, self._live_pump)
+
+    def live_auth(self, mode):
+        email, pw = self.live_email.get().strip(), self.live_pw.get()
+        if mode != "reset" and not pw:
+            self.live_msg.config(text="Please enter a password.")
+            return
+        try:
+            cfg = ai_lines.load_config()
+            client = livechat.Client(cfg.get("firebase_api_key") or livechat.FIREBASE_API_KEY,
+                                     cfg.get("firebase_db_url") or livechat.FIREBASE_DB_URL)
+        except Exception as e:
+            self.live_msg.config(text=str(e))
+            return
+        self.live_msg.config(text="Working…")
+
+        def fn():
+            if mode == "signup":
+                client.sign_up(email, pw)
+            elif mode == "login":
+                client.sign_in(email, pw)
+            else:
+                client.reset_password(email)
+                return None
+            return client
+
+        def done(res, exc):
+            if exc:
+                self.live_msg.config(text=str(exc))
+            elif mode == "reset":
+                self.live_msg.config(text="If that email has an account, a password-reset mail was sent.")
+            else:
+                self._live_logged_in(res)
+
+        self._live_async(fn, done)
+
+    def _live_logged_in(self, client):
+        self.live = client
+        self.live_pw.set("")
+        cfg = ai_lines.load_config()
+        cfg["live_email"] = client.email
+        ai_lines.save_config(cfg)
+        self.live_msg.config(text="")
+        self.live_who.config(text=f"Signed in as {client.email}")
+        self.live_login.pack_forget()
+        self.live_main.pack(fill="both", expand=True)
+        if not self._live_tick_on:
+            self._live_tick_on = True
+            self.after(2500, self._live_tick)
+        if self.live_peer.get().strip():
+            self.live_open()
+
+    def live_logout(self):
+        self.live, self._live_room, self._live_last = None, None, None
+        self.live_main.pack_forget()
+        self.live_login.pack(fill="both", expand=True)
+
+    def live_open(self):
+        if self.live is None:
+            return
+        try:
+            room = livechat.room_for(self.live.email, self.live_peer.get())
+        except livechat.ChatError as e:
+            self.live_status.config(text=str(e))
+            return
+        self._live_room, self._live_last, self._live_seen = room, None, set()
+        self.live_text.config(state="normal")
+        self.live_text.delete("1.0", "end")
+        self.live_text.insert("end", f"Chat with {self.live_peer.get().strip().lower()} - say hello!\n\n", ("sys",))
+        self.live_text.config(state="disabled")
+        self.live_status.config(text="")
+        cfg = ai_lines.load_config()
+        cfg["live_peer"] = self.live_peer.get().strip()
+        ai_lines.save_config(cfg)
+        self._live_fetch()
+        self.live_entry.focus_set()
+
+    def _live_tick(self):
+        if self.live is None:
+            self._live_tick_on = False
+            return
+        self._live_fetch()
+        self.after(2500, self._live_tick)
+
+    def _live_fetch(self):
+        if self.live is None or not self._live_room or self._live_busy:
+            return
+        self._live_busy = True
+        client, room, last = self.live, self._live_room, self._live_last
+
+        def done(msgs, exc):
+            self._live_busy = False
+            if client is not self.live or room != self._live_room:
+                return                                    # logged out / switched chat meanwhile
+            if exc:
+                self.live_status.config(text=str(exc))
+                return
+            self.live_status.config(text="")
+            for m in msgs or []:
+                if m["key"] in self._live_seen:
+                    continue
+                self._live_seen.add(m["key"])
+                self._live_last = max(self._live_last or "", m["key"])
+                self._live_render(m)
+
+        self._live_async(lambda: client.fetch(room, last), done)
+
+    def _live_render(self, m):
+        mine = str(m.get("from", "")).lower() == self.live.email
+        ts = m.get("ts")
+        stamp = time.strftime("%H:%M", time.localtime(ts / 1000)) if isinstance(ts, (int, float)) else ""
+        t = self.live_text
+        t.config(state="normal")
+        t.insert("end", f"{'You' if mine else m.get('from', '?')}  {stamp}\n", ("me_h" if mine else "other_h",))
+        t.insert("end", str(m["text"]) + "\n\n")
+        t.config(state="disabled")
+        t.see("end")
+        if not mine and not self.chat_visible:
+            self.chat_btn.config(text="Chat / Feedback ●")      # new message while the panel is closed
+
+    def live_send(self):
+        text = self.live_entry.get().strip()
+        if not text:
+            return
+        if self.live is None or not self._live_room:
+            self.live_status.config(text="Enter an email and click Open first.")
+            return
+        self.live_entry.delete(0, "end")
+        client, room = self.live, self._live_room
+
+        def done(res, exc):
+            if exc:
+                self.live_status.config(text=f"Not sent: {exc}")
+                self.live_entry.insert(0, text)
+            else:
+                self._live_fetch()                         # show it right away
+
+        self._live_async(lambda: client.send(room, text), done)
 
     def read_text(self):
         i = self.selected()
