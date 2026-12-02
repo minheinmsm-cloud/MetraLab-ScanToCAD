@@ -24,6 +24,7 @@ class OCRLine:
     y_end: int
     text: str
     confidence: float  # 0-100
+    source: str = "tesseract"  # or "gemini" when re-read by the assistant
 
 
 class LineScanOCR:
@@ -37,6 +38,8 @@ class LineScanOCR:
         merge_gap=4,         # gaps smaller than this merge into one line
         whitelist=None,      # e.g. "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-"
         min_conf=0,          # drop lines below this confidence
+        assistant=None,      # optional GeminiAssistant for weak lines
+        fallback_conf=60,    # lines below this confidence go to the assistant
     ):
         self.lang = lang
         self.hold_back = hold_back
@@ -45,6 +48,8 @@ class LineScanOCR:
         self.min_line_height = min_line_height
         self.merge_gap = merge_gap
         self.min_conf = min_conf
+        self.assistant = assistant
+        self.fallback_conf = fallback_conf
         self.config = "--oem 1 --psm 7"
         if whitelist:
             self.config += f" -c tessedit_char_whitelist={whitelist}"
@@ -135,10 +140,16 @@ class LineScanOCR:
                 trim_to = max(0, y0 - self.pad)
                 break
             a, b = max(0, y0 - self.pad), min(h, y1 + self.pad)
-            text, conf = self._ocr_line(gray[a:b])
+            crop = gray[a:b]
+            text, conf = self._ocr_line(crop)
+            source = "tesseract"
+            if self.assistant and conf < self.fallback_conf:
+                better = self.assistant.reread_line(crop, text)
+                if better and better != text:
+                    text, conf, source = better, 100.0, "gemini"
             if text and conf >= self.min_conf:
                 results.append(
-                    OCRLine(self._offset + y0, self._offset + y1, text, conf)
+                    OCRLine(self._offset + y0, self._offset + y1, text, conf, source)
                 )
 
         if final:
